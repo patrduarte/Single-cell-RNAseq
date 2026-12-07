@@ -1,0 +1,161 @@
+---
+title: "TF_inference"
+output: html_document
+date: "2025-03-27"
+---
+#https://saezlab.github.io/decoupleR/articles/tf_sc.html
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+```
+
+
+```{r loading packages}
+library(Seurat)
+library(decoupleR)
+library(dplyr)
+library(tibble)
+library(tidyr)
+library(patchwork)
+library(ggplot2)
+library(pheatmap)
+library(OmnipathR)
+library(RColorBrewer)
+```
+
+## Load data
+
+```{r load data, echo=FALSE}
+data <- readRDS("snMyodata.rds")
+```
+
+## Visualize data
+
+```{r visualize dataset, echo=FALSE}
+#Define Color palette
+colorplt = c("#4596AF", "#A1776C","#A4D3EE", "#E9967A" ) 
+names(colorplt) <- c("EOM CTR", "TA CTR", "EOM LLC1", "TA LLC1")
+
+DimPlot(data, reduction = "umap", label = F, cols = colorplt, pt.size = 0.5)
+```
+
+## CollecTRI network
+
+CollecTRI is a comprehensive resource containing a curated collection of TFs and their transcriptional targets compiled from 12 different resources. Interactions are weighted by their mode of regulation (activation or inhibition).
+
+The argument split_complexes keeps complexes or splits them into subunits, by default we recommend to keep complexes together.
+
+```{r CollecTRI, echo=FALSE}
+net <- get_collectri(organism='mouse', split_complexes=FALSE)
+```
+
+## Activity inference
+
+To infer TF enrichment scores we will run the Univariate Linear Model (ulm) method. For each sample in our dataset (mat) and each TF in our network (net), it fits a linear model that predicts the observed gene expression based solely on the TF's TF-Gene interaction weights. Once fitted, the obtained t-value of the slope is the score. If it is positive, we interpret that the TF is active and if it is negative we interpret that it is inactive.
+
+```{r Activity Inference, echo=FALSE}
+# Extract the normalized log-transformed counts
+mat <- as.matrix(data@assays$RNA@data)
+
+# Run ulm
+acts <- run_ulm(mat=mat, net=net, .source='source', .target='target',
+                .mor='mor', minsize = 5)
+
+```
+
+## Extract and store the Univariate Linear Model
+
+```{r Extract and store model, echo=FALSE}
+# Extract ulm and store it in tfsulm in pbmc
+data[['tfsulm']] <- acts %>%
+  pivot_wider(id_cols = 'source', names_from = 'condition',
+              values_from = 'score') %>%
+  column_to_rownames('source') %>%
+  Seurat::CreateAssayObject(.)
+
+# Change assay
+DefaultAssay(object = data) <- "tfsulm"
+
+# Scale the data
+data <- ScaleData(data)
+data@assays$tfsulm@data <- data@assays$tfsulm@scale.data
+
+###saveRDS
+saveRDS(data, "snMyodata-ULM.rds")
+```
+
+### Alternatively - Load directly the ULM data
+
+```{r load data, echo=FALSE}
+data <- readRDS("snMyodata-ULM.rds")
+```
+
+
+#TF activity 
+Plot the mean activity per cluster of the top 25 most variable TFs
+
+```{r TF activity, echo=FALSE}
+#number of TFs to plot
+n_tfs <- 25
+# Extract activities from object as a long dataframe
+df <- t(as.matrix(data@assays$tfsulm@data)) %>%
+  as.data.frame() %>%
+  mutate(cluster = Idents(data)) %>%
+  pivot_longer(cols = -cluster, names_to = "source", values_to = "score") %>%
+  group_by(cluster, source) %>%
+  summarise(mean = mean(score))
+
+# Get top tfs with more variable means across clusters
+tfs <- df %>%
+  group_by(source) %>%
+  summarise(std = sd(mean)) %>%
+  arrange(-abs(std)) %>%
+  head(n_tfs) %>%
+  pull(source)
+
+# Subset long data frame to top tfs and transform to wide matrix
+top_acts_mat <- df %>%
+  filter(source %in% tfs) %>%
+  pivot_wider(id_cols = 'cluster', names_from = 'source',
+              values_from = 'mean') %>%
+  column_to_rownames('cluster') %>%
+  as.matrix()
+
+#transpose matrix to plot
+top_acts_mat_tr <- t(top_acts_mat)
+
+```
+
+
+```{r Plot activity, echo=FALSE, out.height=70%}
+# Choose color palette
+palette_length = 100
+#my_color = colorRampPalette(c("navyblue", "white", "red3"))(palette_length)
+
+colors <- rev(RColorBrewer::brewer.pal(n = 11, name = "RdBu"))
+my_color <- grDevices::colorRampPalette(colors = colors)(palette_length)
+
+#Define breaks for snMyo dataset
+my_breaks <- c(seq(-2, 0, length.out=ceiling(palette_length/2) + 1),
+               seq(0.05, 2, length.out=floor(palette_length/2)))
+
+# Plot
+hm1 <- pheatmap(top_acts_mat_tr, border_color = NA, cluster_cols = F, cellwidth = 20, cellheight = 15, color = my_color, breaks = my_breaks)
+ggsave("Results/top25TF_snMyodata.pdf", plot = hm1, height = 7 , dpi = 600)
+```
+
+
+##Plot activity
+
+```{r Plot activity, echo=FALSE, out.height= 50%}
+p1 <- DimPlot(data, reduction = "umap", label = TRUE, cols = colorplt, pt.size = 0.5) +  NoLegend() + ggtitle('Cell types')
+p2 <- (FeaturePlot(data, features = c("Foxo3")) & 
+  scale_colour_gradient2(low = 'blue', mid = 'white', high = 'red')) + ggtitle('FoxO3 activity')
+DefaultAssay(object = data) <- "RNA"
+p3 <- FeaturePlot(data, features = c("Foxo3")) + ggtitle('FoxO3 expression')
+DefaultAssay(object = data) <- "tfsulm"
+p4 <- p2 | p3
+ggsave("Results/Foxo3_act_exp.pdf", plot = p4, height = 3, width = 7, dpi = 600)
+
+```
