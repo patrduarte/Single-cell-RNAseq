@@ -1,1 +1,1 @@
-Scripts used for the EOM & TA project
+Scripts used for EOM & TA project
